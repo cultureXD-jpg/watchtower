@@ -42,6 +42,8 @@ const dom = new JSDOM(html, {
   url:'http://localhost/', runScripts:'dangerously', pretendToBeVisual:true, virtualConsole:vc, storageQuota:300e6,
   beforeParse(w){
     w.__COINSCOUT_ENGINE__ = true;
+    /* learning log archive: one finished coin per line, kept for good */
+    w.__learnArchive = line => { try{ fs.appendFileSync(path.join(DATA, 'learn.jsonl'), line + '\n'); }catch(e){ console.error('learn archive failed:', e.message); } };
     w.fetch = (...a) => fetch(...a);
     w.AbortController = AbortController;
     w.matchMedia = () => ({matches:true, addEventListener(){}, removeEventListener(){}});
