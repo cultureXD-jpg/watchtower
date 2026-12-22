@@ -307,7 +307,7 @@ const IS_REMOTE = !IS_ENGINE && /^https?:$/.test(location.protocol);
 const SECRETS = ['heliusKey', 'tgToken'];
 const hasSecret = k => !!(CFG[k] || (CFG._has && CFG._has[k]));
 const hasKey = () => hasSecret('heliusKey');
-const VERSION = 'v34 · Dec 1';
+const VERSION = 'v35 · Dec 21';
 try{ document.getElementById('verTag').textContent = VERSION; }catch(e){}
 /* =====================================================================
    Coin Scout: scans new Solana coins, checks them, and paper-trades.
@@ -2160,11 +2160,11 @@ function lifeSellCheck(p){
   return null;
 }
 /* =====================================================================
-   Learning log: every coin with a price is measured when first seen, then again 1, 6 and 24 hours later,
+   Learning log: every coin with a price is measured when first seen, then again 1, 6, 24, 48 and 72 hours later,
    whether or not it was bought. Over time it shows which early numbers (liquidity, volume, buys vs sells)
    go with coins that survive the day. Uses DexScreener only, no Helius credits.
    ===================================================================== */
-const LEARN = {AT:[1, 6, 24], MAX_WATCH:10000, MAX_ROWS:8000, BATCH:600};
+const LEARN = {AT:[1, 6, 24, 48, 72], MAX_WATCH:12000, MAX_ROWS:8000, BATCH:600};
 function learnAdd(c, m){
   const L = S.learn;
   if (L.watch[c.mint] || Object.keys(L.watch).length >= LEARN.MAX_WATCH) return;
@@ -2192,7 +2192,9 @@ async function learnStep(){
       /* a coin whose price data is gone is dead: no need to check it again */
       if (h === LEARN.AT[LEARN.AT.length - 1] || w.at[h].gone){
         const last = w.at[h];
-        w.alive = !last.gone && last.r >= 0.5 && (last.liq || 0) >= 5000;
+        const a24 = w.at[24] || last;
+        w.alive = !a24.gone && a24.r >= 0.5 && (a24.liq || 0) >= 5000;
+        w.alive72 = !!w.at[72] && !last.gone && last.r >= 0.5 && (last.liq || 0) >= 5000;
         w.done = t; L.rows.push(w); delete L.watch[w.mint];
         /* on the server, every finished coin is also kept in a file, so the history is not limited to MAX_ROWS */
         if (window.__learnArchive) try{ window.__learnArchive(JSON.stringify(w)); }catch(e){}
