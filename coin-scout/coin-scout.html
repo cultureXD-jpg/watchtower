@@ -307,7 +307,7 @@ const IS_REMOTE = !IS_ENGINE && /^https?:$/.test(location.protocol);
 const SECRETS = ['heliusKey', 'tgToken'];
 const hasSecret = k => !!(CFG[k] || (CFG._has && CFG._has[k]));
 const hasKey = () => hasSecret('heliusKey');
-const VERSION = 'v35 · Dec 21';
+const VERSION = 'v36 · Dec 22';
 try{ document.getElementById('verTag').textContent = VERSION; }catch(e){}
 /* =====================================================================
    Coin Scout: scans new Solana coins, checks them, and paper-trades.
@@ -399,7 +399,8 @@ function fresh(){
     equity:[[now(), +CFG.startCash]], stats:{seen:0, quick:0, deep:0, bought:0}, deepTimes:[], running:false, lastScan:0, solUsd:150};
 }
 let S = Object.assign(fresh(), store.get('state') || {});
-S.blacklist = S.blacklist || {}; S.strikes = S.strikes || {}; S.study = S.study || {queue:[], done:{}, wallets:{}, hits:[], runners:0, flops:0, times:[]}; S.life = S.life || {d:[], a:[]}; S.learn = S.learn || {watch:{}, rows:[], added:0}; S.funderQueue = S.funderQueue || []; S.rcQueue = S.rcQueue || [];
+S.blacklist = S.blacklist || {}; S.strikes = S.strikes || {}; S.study = S.study || {queue:[], done:{}, wallets:{}, hits:[], runners:0, flops:0, times:[]}; S.life = S.life || {d:[], a:[]}; S.learn = S.learn || {watch:{}, rows:[], added:0};
+if (window.__learnArchive && S.learn.rows.length && S.learn.rows[0].f) S.learn.rows = S.learn.rows.map(w => ({mint:w.mint, t0:w.t0, alive:w.alive, alive72:w.alive72, done:w.done})); S.funderQueue = S.funderQueue || []; S.rcQueue = S.rcQueue || [];
 let saveT = null, saveWarned = false;
 function save(){
   clearTimeout(saveT);
@@ -1133,7 +1134,7 @@ async function buy(c, m, h, deep, dec, creator){
     dec, dex:m.dex, pair:m.pair, route, quoted, impact, creator, created:m.created || null,
     at0:{vol1h:m.vol1h, txs1h:m.buys1h + m.sells1h, avgTrade:(m.buys1h + m.sells1h) ? m.vol1h / (m.buys1h + m.sells1h) : null, ch5m:m.ch5m, ch1h:m.ch1h, ageMin:m.created ? Math.round((now() - m.created) / 60000) : null, mcap:m.mcap}};
   S.positions.push(p); S.stats.bought++;
-  c.status = 'bought'; c.reason = 'Bought';
+  c.status = 'bought'; c.reason = 'Bought'; learnEv(c, 'bought', 'Bought');
   tradeAlert('🟢 <b>Bought ' + esc(p.sym) + '</b>: ' + usd(size) + ' at ' + price(avg) + '\n' + usd(m.mcap) + ' market cap · ' + usd(m.liq) + ' liquidity · via ' + esc(route) + (m.url ? '\n' + m.url : ''));
   feed('buy', p.sym, 'Bought ' + usd(size) + ' at ' + price(avg) + (quoted ? ' (real quote, via ' + route + ')' : ' (estimated)') + '. ' + bits.slice(0, 4).join(' · '), tagOf(p.mint));
   equityPoint(); save(); render();
@@ -1358,16 +1359,16 @@ function countReject(key){ S.rejects[key] = (S.rejects[key] || 0) + 1; }
 function verdict(c, r){
   c.reason = r.key; c.detail = r.detail;
   if (r.hard){
-    c.status = 'rejected'; countReject(r.key);
+    c.status = 'rejected'; countReject(r.key); learnEv(c, 'rejected', r.key);
     feed(r.key === 'Too old' ? 'wait' : 'reject', c.sym || short(c.mint), 'Skipped: ' + r.key + (r.detail ? ' (' + r.detail + ')' : ''), tagOf(c.mint));
     return;
   }
   if (c.tries >= MAX_TRIES || now() - c.first > CFG.maxAgeHr * 3600e3){
-    c.status = 'expired'; countReject(r.key);
+    c.status = 'expired'; countReject(r.key); learnEv(c, 'expired', r.key);
     if (SHOW_ALL) feed('wait', c.sym || short(c.mint), 'Stopped watching after ' + c.tries + ' checks: ' + r.key, tagOf(c.mint));
     return;
   }
-  c.status = 'waiting'; c.next = now() + (r.mins || 5) * 60000;
+  c.status = 'waiting'; c.next = now() + (r.mins || 5) * 60000; learnEv(c, 'waiting', r.key);
   if (SHOW_ALL && !c.lastLogged){ c.lastLogged = r.key; feed('wait', c.sym || short(c.mint), 'Watching: ' + r.key + (r.detail ? ' (' + r.detail + ')' : '') + '. Will keep checking it quietly.', tagOf(c.mint)); }
 }
 const later = (key, detail, mins) => ({ok:false, hard:false, key, detail:detail || '', mins});
@@ -1399,6 +1400,7 @@ async function processOne(c, m){
   }
   if (rep && rep.creator) c.creator = rep.creator;
   r = rugEval(rep, m);
+  learnRc(c, sr.src, r, !!rep);
   if (!r.ok){
     if (r.key === 'RugCheck says it already rugged' && c.creator) blRug(c.creator, c, 'RugCheck marked ' + (c.sym || 'their coin') + ' as rugged');
     return verdict(c, r);
@@ -2164,20 +2166,123 @@ function lifeSellCheck(p){
    whether or not it was bought. Over time it shows which early numbers (liquidity, volume, buys vs sells)
    go with coins that survive the day. Uses DexScreener only, no Helius credits.
    ===================================================================== */
-const LEARN = {AT:[1, 6, 24, 48, 72], MAX_WATCH:12000, MAX_ROWS:8000, BATCH:600};
+const LEARN = {AT:[1, 6, 24, 48, 72], MAX_WATCH:12000, MAX_ROWS:8000, BATCH:600, MIN_FOR:62, MIN_MAX:150, EV_MAX:22};
+const ARCHIVED = () => !!window.__learnArchive;   // on the server, finished coins live in files, so the saved state keeps only a slim copy
+/* What the bot decided about a followed coin, with seconds since first sight, kept in order and never overwritten.
+   (The old 'why' field is the bot's reason at the 1-hour checkpoint, which can describe what happened later.) */
+function learnEv(c, st, key){
+  const w = S.learn && S.learn.watch[c.mint]; if (!w) return;
+  const ev = w.ev || (w.ev = []), last = ev[ev.length - 1];
+  if (last && last[1] === st && last[2] === key) return;
+  if (ev.length >= LEARN.EV_MAX && st === 'waiting') return;   // end states (bought / rejected / expired) are always kept
+  ev.push([Math.round((now() - w.t0) / 1000), st, key || '']);
+}
+/* The first real RugCheck (or Helius) safety verdict on a followed coin, with seconds since first sight.
+   "No report yet" is not a verdict: only the time of the first try is kept for it. */
+function learnRc(c, src, r, hadReport){
+  const w = S.learn && S.learn.watch[c.mint]; if (!w || w.rc) return;
+  const dt = Math.round((now() - w.t0) / 1000);
+  if (w.rc0 == null) w.rc0 = dt;
+  if (!hadReport) return;
+  w.rc = {dt, src:src || '', ok:!!r.ok, hard:!!r.hard, key:r.ok ? '' : (r.key || '')};
+}
+const sig4 = x => +x.toPrecision(4);
+/* How long a coin's minute prices are kept: the first 62 minutes, or longer for coins that got far in the checks
+   (31 minutes past the bot's last decision, or for as long as the bot holds it), at most 150 minutes. */
+function learnMinUntil(w){
+  if (S.positions.some(p => p.mint === w.mint)) return w.t0 + LEARN.MIN_MAX * 60000;
+  const c = S.seen[w.mint], e = w.ev && w.ev[w.ev.length - 1];
+  const mins = c && c.passedQuick && e ? Math.max(LEARN.MIN_FOR, e[0] / 60 + 31) : LEARN.MIN_FOR;
+  return w.t0 + Math.min(LEARN.MIN_MAX, mins) * 60000;
+}
+/* Sum up a coin's minute-by-minute prices, file the full series on the server, and keep only the summary.
+   Points are [seconds since first sight, price / first-sight price, liquidity]; a missed quote is [sec, null, null]. */
+function learnFinishMin(w){
+  if (!w.mp || w.mDone) return;
+  const ok = w.mp.filter(p => p[1] != null && p[1] > 0), first = cond => { const p = w.mp.find(cond); return p ? p[0] : null; };
+  const to30 = ok.filter(p => p[0] <= 1800);
+  /* a rug: 3 missed quotes in a row, the price down 90%, or (where liquidity is known) liquidity down 80% from its best */
+  let rug = null, miss = 0, bestLiq = 0;
+  for (const p of w.mp){
+    if (p[1] == null){ if (++miss >= 3){ rug = p[0]; break; } continue; }
+    miss = 0;
+    if (p[1] <= 0.1){ rug = p[0]; break; }
+    if (p[2] != null){ if (bestLiq >= 5000 && p[2] < bestLiq * 0.2){ rug = p[0]; break; } bestLiq = Math.max(bestLiq, p[2]); }
+  }
+  w.m1 = {n:w.mp.length, ok:ok.length, last:w.mp.length ? w.mp[w.mp.length - 1][0] : null,
+    hi:ok.length ? Math.max(...ok.map(p => p[1])) : null, lo:ok.length ? Math.min(...ok.map(p => p[1])) : null,
+    hi30:to30.length ? Math.max(...to30.map(p => p[1])) : null, lo30:to30.length ? Math.min(...to30.map(p => p[1])) : null,
+    r30:to30.length ? to30[to30.length - 1][1] : null,
+    up20:first(p => p[1] != null && p[1] >= 1.2), up50:first(p => p[1] != null && p[1] >= 1.5),
+    down10:first(p => p[1] != null && p[1] <= 0.9), down20:first(p => p[1] != null && p[1] <= 0.8), rug};
+  if (window.__learnArchive) try{ window.__learnArchive(JSON.stringify({mint:w.mint, t0:w.t0, p0:w.p0, mp:w.mp, px:w.px || []}), 'min'); }catch(e){}
+  delete w.mp; delete w.px; w.mDone = true;
+}
+/* Every minute, price every followed coin that is still in its sampling window, 30 coins per request,
+   each batch stamped with its own time, so the bot's real exits (+20% / stop / 30 min) can be replayed later. */
+let minuting = false;
+async function learnMinuteStep(){
+  if (minuting) return; minuting = true;
+  try{
+    const L = S.learn, t = now();
+    let finished = 0;
+    for (const w of Object.values(L.watch)) if (w.mp && !w.mDone && t >= learnMinUntil(w)){ learnFinishMin(w); finished++; }
+    if (finished) save();
+    const live = Object.values(L.watch).filter(w => !w.mDone && t < learnMinUntil(w));
+    for (let i = 0; i < live.length; i += 30){
+      const part = live.slice(i, i + 30);
+      let mm; try{ mm = await dsPairs(part.map(w => w.mint)); }catch(e){ continue; }   // a failed batch only loses its own minute
+      const t2 = now();
+      for (const w of part){
+        if (!L.watch[w.mint] || w.mDone) continue;   // finished while we were fetching
+        const m = mm.get(w.mint), sec = Math.round((t2 - w.t0) / 1000), pts = w.mp || (w.mp = []);
+        pts.push(m && m.price > 0 ? [sec, sig4(m.price / w.p0), m.liq == null ? null : Math.round(m.liq)] : [sec, null, null]);
+        /* note pool or exchange switches (e.g. leaving the pump.fun curve), so a price jump from a switch isn't read as a real move */
+        if (m && m.pair && m.pair !== w.lp){ if (w.lp) (w.px || (w.px = [])).push([sec, m.dex + (m.curve ? ':curve' : ''), m.pair]); w.lp = m.pair; }
+      }
+    }
+  } finally { minuting = false; }
+}
+/* keep only what the dashboard and the survival count need for a finished coin; the full row is in learn.jsonl */
+const slimRow = w => ({mint:w.mint, t0:w.t0, alive:w.alive, alive72:w.alive72, done:w.done});
 function learnAdd(c, m){
   const L = S.learn;
-  if (L.watch[c.mint] || Object.keys(L.watch).length >= LEARN.MAX_WATCH) return;
+  if (L.watch[c.mint]) return;
+  if (Object.keys(L.watch).length >= LEARN.MAX_WATCH){ L.skipped = (L.skipped || 0) + 1; return; }
   L.watch[c.mint] = {mint:c.mint, sym:m.sym || c.sym || '', src:c.src || '', t0:now(), p0:m.price, created:m.created || null, at:{},
     f:{liq:m.liq, mcap:m.mcap, vol5m:m.vol5m, vol1h:m.vol1h, buys5m:m.buys5m, sells5m:m.sells5m, buys1h:m.buys1h, sells1h:m.sells1h,
-       ch5m:m.ch5m, ch1h:m.ch1h, ageMin:m.created ? Math.round((now() - m.created) / 60000) : null, dex:m.dex, curve:!!m.curve}};
+       ch5m:m.ch5m, ch1h:m.ch1h, ageMin:m.created ? Math.round((now() - m.created) / 60000) : null, dex:m.dex, curve:!!m.curve}, lp:m.pair || ''};
   L.added++;
 }
-let learning = false;
+/* A coin whose price data is gone, or whose pool is empty or price down 95%, is dead: no need to check it again.
+   Finishing these early keeps room in the watch list for new coins. The last checkpoint finishes every coin. */
+const learnDead = a => !a.gone && ((a.liq != null && a.liq < 1000) || a.r < 0.05);
+function learnMaybeFinish(w, h, t){
+  const L = S.learn, a = w.at[h], dead = learnDead(a);
+  if (!(h === LEARN.AT[LEARN.AT.length - 1] || a.gone || dead)) return false;
+  if (dead) w.dead = h;
+  const a24 = w.at[24] || a;
+  w.alive = !a24.gone && a24.r >= 0.5 && (a24.liq || 0) >= 5000;
+  w.alive72 = !!w.at[72] && !a.gone && a.r >= 0.5 && (a.liq || 0) >= 5000;
+  learnFinishMin(w);
+  w.done = t; delete L.watch[w.mint];
+  /* on the server, every finished coin is kept in a file, so the history is not limited to MAX_ROWS */
+  if (window.__learnArchive) try{ window.__learnArchive(JSON.stringify(w)); }catch(e){}
+  L.rows.push(ARCHIVED() ? slimRow(w) : w);
+  return true;
+}
+let learning = false, learnSwept = false;
 async function learnStep(){
   if (learning) return; learning = true;
   try{
     const L = S.learn, t = now();
+    /* once after an update: finish coins already followed whose latest checkpoint shows them dead */
+    if (!learnSwept){
+      learnSwept = true;
+      for (const w of Object.values(L.watch)){ const h = [...LEARN.AT].reverse().find(x => w.at[x]); if (h) learnMaybeFinish(w, h, t); }
+      if (L.rows.length > LEARN.MAX_ROWS) L.rows.splice(0, L.rows.length - LEARN.MAX_ROWS);
+      save();
+    }
     const dueAt = w => LEARN.AT.find(h => !w.at[h] && t - w.t0 >= h * 3600e3);
     const due = Object.values(L.watch).filter(w => dueAt(w)).sort((a, b) => a.t0 - b.t0).slice(0, LEARN.BATCH);
     if (!due.length) return;
@@ -2189,16 +2294,7 @@ async function learnStep(){
         const c = S.seen[w.mint]; w.bot = c ? c.status : ''; w.why = c ? (c.reason || '') : '';
         if (S.trades.some(x => x.mint === w.mint) || S.positions.some(x => x.mint === w.mint)) w.bot = 'bought';
       }
-      /* a coin whose price data is gone is dead: no need to check it again */
-      if (h === LEARN.AT[LEARN.AT.length - 1] || w.at[h].gone){
-        const last = w.at[h];
-        const a24 = w.at[24] || last;
-        w.alive = !a24.gone && a24.r >= 0.5 && (a24.liq || 0) >= 5000;
-        w.alive72 = !!w.at[72] && !last.gone && last.r >= 0.5 && (last.liq || 0) >= 5000;
-        w.done = t; L.rows.push(w); delete L.watch[w.mint];
-        /* on the server, every finished coin is also kept in a file, so the history is not limited to MAX_ROWS */
-        if (window.__learnArchive) try{ window.__learnArchive(JSON.stringify(w)); }catch(e){}
-      }
+      learnMaybeFinish(w, h, t);
     }
     if (L.rows.length > LEARN.MAX_ROWS) L.rows.splice(0, L.rows.length - LEARN.MAX_ROWS);
     save();
@@ -2206,8 +2302,9 @@ async function learnStep(){
 }
 function learnNote(){
   const L = S.learn; if (!L) return '';
-  const done = L.rows.length, alive = L.rows.filter(w => w.alive).length;
-  return ' · Learning log: ' + Object.keys(L.watch).length + ' coins followed, ' + done + ' finished' + (done ? ' (' + Math.round(alive / done * 100) + '% survived 24h)' : '');
+  const nw = L.nWatch != null ? L.nWatch : Object.keys(L.watch).length;
+  const done = L.nDone != null ? L.nDone : L.rows.length, alive = L.nAlive != null ? L.nAlive : L.rows.filter(w => w.alive).length;
+  return ' · Learning log: ' + nw + ' coins followed, ' + done + ' finished' + (done ? ' (' + Math.round(alive / done * 100) + '% survived 24h)' : '');
 }
 function renderLife(){
   const el = $('#life'); if (!el) return;
@@ -2314,7 +2411,9 @@ function remoteCmd(c){
 }
 function slim(){
   const all = Object.values(S.seen);
-  const s = Object.assign({}, S, {seen:{}, funderQueue:[], rcQueue:[], equity:S.equity.slice(-800)});
+  const L = S.learn || {watch:{}, rows:[]};
+  const s = Object.assign({}, S, {seen:{}, funderQueue:[], rcQueue:[], equity:S.equity.slice(-800),
+    learn:{watch:{}, rows:[], added:L.added, skipped:L.skipped || 0, nWatch:Object.keys(L.watch).length, nDone:L.rows.length, nAlive:L.rows.filter(w => w.alive).length}});
   s._waiting = all.filter(c => c.status === 'waiting' || c.status === 'new').length;
   s._after = afterStats(all);
   s._deepSym = DEEP.running && S.seen[DEEP.running] ? S.seen[DEEP.running].sym : '';
@@ -2483,6 +2582,7 @@ if (IS_REMOTE){
   setInterval(holderWatch, 30000);
   setInterval(trackSkipped, 2 * 60000);
   setInterval(learnStep, 5 * 60000);
+  setInterval(learnMinuteStep, 60000);
   setInterval(() => { studyStep().catch(() => {}); }, 45000);
   setInterval(trackSold, 60000);
   setInterval(solPrice, 10 * 60000);
