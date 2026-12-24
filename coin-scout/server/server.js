@@ -43,6 +43,7 @@ const dom = new JSDOM(html, {
   beforeParse(w){
     w.__COINSCOUT_ENGINE__ = true;
     /* learning log archive: one finished coin per line, kept for good */
+    w.__rss = () => process.memoryUsage.rss();   // lets the learning log stop adding coins if the server runs short of memory
     w.__learnArchive = (line, kind) => { try{ fs.appendFileSync(path.join(DATA, kind === 'min' ? 'learn-min.jsonl' : 'learn.jsonl'), line + '\n'); }catch(e){ console.error('learn archive failed:', e.message); } };
     w.fetch = (...a) => fetch(...a);
     w.AbortController = AbortController;
@@ -51,10 +52,14 @@ const dom = new JSDOM(html, {
   }
 });
 const W = dom.window;
+saved = null;   // the page has its own copy now; this one was holding ~50 MB for nothing
 const UP_SINCE = Date.now();
 let lastUpdate = 0;
 
-function persist(){
+function flushPage(){ try{ if (typeof W.__flushSave === 'function') W.__flushSave(); }catch(e){ console.error('flush failed:', e.message); } }
+/* write now (on exit, after a command): flush the page's pending save, then write */
+function persist(){ flushPage(); writeStore(); }
+function writeStore(){
   try{
     const o = {};
     for (let i = 0; i < W.localStorage.length; i++){ const k = W.localStorage.key(i); o[k] = W.localStorage.getItem(k); }
@@ -63,7 +68,8 @@ function persist(){
     fs.renameSync(tmp, STORE_FILE);
   }catch(e){ console.error('save failed:', e.message); }
 }
-setInterval(persist, 15000);
+/* every 15 s: flush, then write a moment later, once the page has let go of its previous copy (keeps memory peaks lower) */
+setInterval(() => { flushPage(); setTimeout(writeStore, 20); }, 15000);
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { persist(); process.exit(0); });
 process.on('uncaughtException', e => console.error('uncaught:', e && e.stack));
 process.on('unhandledRejection', e => console.error('unhandled:', e && (e.stack || e)));
