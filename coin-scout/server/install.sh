@@ -40,8 +40,10 @@ if [ ! -f /swapfile ]; then
   fallocate -l 1G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile && echo '/swapfile none swap sw 0 0' >> /etc/fstab
 fi
 
+cp "$APP/server/systemd/coin-scout-lab.service" "$APP/server/systemd/coin-scout-lab.timer" /etc/systemd/system/   # v38: nightly lab report
 systemctl daemon-reload
 systemctl enable coin-scout >/dev/null 2>&1
+systemctl enable --now coin-scout-lab.timer >/dev/null 2>&1
 systemctl restart coin-scout
 sleep 2
 IP=$(curl -s -4 --max-time 5 https://ifconfig.me || hostname -I | awk '{print $1}')

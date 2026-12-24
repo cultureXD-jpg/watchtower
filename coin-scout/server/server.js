@@ -33,6 +33,7 @@ if (!saved['coinscout:cfg']){
 }
 
 /* ---------- the bot ---------- */
+let soonT = null, labC = {m:0, v:null}, lastCfg = '';
 const vc = new VirtualConsole();
 vc.on('error', (...a) => console.error('[bot]', ...a));
 vc.on('warn', (...a) => console.warn('[bot]', ...a));
@@ -44,6 +45,10 @@ const dom = new JSDOM(html, {
     w.__COINSCOUT_ENGINE__ = true;
     /* learning log archive: one finished coin per line, kept for good */
     w.__rss = () => process.memoryUsage.rss();   // lets the learning log stop adding coins if the server runs short of memory
+    /* v38: after a trade the page asks for a write within 2 s (otherwise the state is written every 60 s) */
+    w.__persistSoon = () => { if (soonT) return; soonT = setTimeout(() => { soonT = null; persist(); }, 2000); };
+    /* v38: the nightly lab's report (lab.js), re-read only when the file changes */
+    w.__labReport = () => { try{ const f = path.join(DATA, 'lab-report.json'), m = fs.statSync(f).mtimeMs; if (m !== labC.m) labC = {m, v:JSON.parse(fs.readFileSync(f, 'utf8'))}; return labC.v; }catch(e){ return null; } };
     w.__learnArchive = (line, kind) => { try{ fs.appendFileSync(path.join(DATA, kind === 'min' ? 'learn-min.jsonl' : 'learn.jsonl'), line + '\n'); }catch(e){ console.error('learn archive failed:', e.message); } };
     w.fetch = (...a) => fetch(...a);
     w.AbortController = AbortController;
@@ -66,10 +71,13 @@ function writeStore(){
     const tmp = STORE_FILE + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(o));
     fs.renameSync(tmp, STORE_FILE);
+    /* v38: the settings without secrets, for the nightly lab (written only when they change) */
+    const cfg = o['coinscout:cfg'];
+    if (cfg && cfg !== lastCfg){ const c = JSON.parse(cfg); for (const k of ['heliusKey', 'tgToken', 'tgChat']) delete c[k]; fs.writeFileSync(path.join(DATA, 'cfg.json'), JSON.stringify(c)); lastCfg = cfg; }
   }catch(e){ console.error('save failed:', e.message); }
 }
-/* every 15 s: flush, then write a moment later, once the page has let go of its previous copy (keeps memory peaks lower) */
-setInterval(() => { flushPage(); setTimeout(writeStore, 20); }, 15000);
+/* every 60 s (v38, was 15 s; trades and commands still write at once): flush, then write a moment later, once the page has let go of its previous copy */
+setInterval(() => { flushPage(); setTimeout(writeStore, 20); }, 60000);
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { persist(); process.exit(0); });
 process.on('uncaughtException', e => console.error('uncaught:', e && e.stack));
 process.on('unhandledRejection', e => console.error('unhandled:', e && (e.stack || e)));

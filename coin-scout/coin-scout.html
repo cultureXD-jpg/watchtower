@@ -307,7 +307,7 @@ const IS_REMOTE = !IS_ENGINE && /^https?:$/.test(location.protocol);
 const SECRETS = ['heliusKey', 'tgToken'];
 const hasSecret = k => !!(CFG[k] || (CFG._has && CFG._has[k]));
 const hasKey = () => hasSecret('heliusKey');
-const VERSION = 'v37 · Dec 24';
+const VERSION = 'v38 · Dec 24';
 try{ document.getElementById('verTag').textContent = VERSION; }catch(e){}
 /* =====================================================================
    Coin Scout: scans new Solana coins, checks them, and paper-trades.
@@ -368,7 +368,7 @@ const FIELDS = [
   {k:'maxCreatorGroup', l:"Creator's group can hold at most", u:'%', d:3},
   {k:'maxBundled', l:'Skip if at least this many wallets bought in the launch block', d:2},
   {k:'deepPerHour', l:'Most deep checks per hour', d:4, h:'Each one uses Helius credits.'},
-  {k:'studyPerHour', l:'Most wallet studies per hour', d:5, h:'Learns which wallets buy early into runners and flops. Each one uses Helius credits.'},
+  {k:'studyPerHour', l:'Most wallet studies per hour', d:0, h:'Paused (0) since v38: it used about 90% of the Helius credits, and coins its "smart" wallets bought did no better than others. Each study uses about 180 credits.'},
   {g:'Deployer blacklist', k:'blAuto', l:'Blacklist deployers automatically', t:'check', d:true, h:'A coin that clearly rugs gets its deployer blacklisted right away.'},
   {k:'blStrikes', l:'Also blacklist a deployer after this many of their coins crash 90%+', d:2},
   {k:'blFunders', l:'Also blacklist whoever funded a blacklisted deployer', t:'check', d:true, h:'Needs your Helius key. Exchanges are left out.'},
@@ -392,6 +392,8 @@ let CFG = Object.assign({}, DEF, store.get('cfg') || {});
 if (!CFG._v15liq){ if (!(+CFG.minLiq >= 25000)) CFG.minLiq = 25000; CFG._v15liq = true; if (!IS_REMOTE) store.set('cfg', CFG); }
 /* v31: the free Helius plan (1M credits a month) ran out in 17 days, so halve deep checks once (a later change in Settings is kept) */
 if (!CFG._v31credits){ if (+CFG.deepPerHour > 4) CFG.deepPerHour = 4; CFG._v31credits = true; if (!IS_REMOTE) store.set('cfg', CFG); }
+/* v38: pause the wallet study once (about 90% of Helius credits, no sign it helps); a later change in Settings is kept */
+if (!CFG._v38study){ CFG.studyPerHour = 0; CFG._v38study = true; if (!IS_REMOTE) store.set('cfg', CFG); }
 
 /* ---------------- state ---------------- */
 function fresh(){
@@ -400,21 +402,35 @@ function fresh(){
 }
 let S = Object.assign(fresh(), store.get('state') || {});
 S.blacklist = S.blacklist || {}; S.strikes = S.strikes || {}; S.study = S.study || {queue:[], done:{}, wallets:{}, hits:[], runners:0, flops:0, times:[]}; S.life = S.life || {d:[], a:[]}; S.learn = S.learn || {watch:{}, rows:[], added:0};
+for (const p of S.positions || []){ delete p.closing; delete p.busy; }   // v38: a sale cut off by a restart must not freeze the position
 if (S.learn.v !== 37){ S.learn.v = 37; S.learn.skipped = 0; S.learn.skip = {}; S.learn.ends = {}; S.learn.since = now(); }
+/* v38: the study's wallet list was 14 MB (61% of the saved data) and mostly sniper bots. Keep the 3,000 wallets that were early
+   on the most winners, each with its last 12 winners and the full count (rn). Runs once; the full list is in backup-2026-12-24-pre-v38.json. */
+if (!IS_REMOTE && !S.study.v38){
+  const ws = S.study.wallets || {}, cnt = v => v.rn || (v.r || []).length;
+  const keep = Object.keys(ws).sort((a, b) => cnt(ws[b]) - cnt(ws[a]) || (ws[b].last || 0) - (ws[a].last || 0)).slice(0, 3000), nw = {};
+  for (const k of keep){ const v = ws[k], n = cnt(v); nw[k] = Object.assign({}, v, {r:(v.r || []).slice(-12)}); if (n > nw[k].r.length) nw[k].rn = n; }
+  S.study.wallets = nw; S.study.v38 = 1;
+}
 if (window.__learnArchive && S.learn.rows.length && S.learn.rows[0].f) S.learn.rows = S.learn.rows.map(w => ({mint:w.mint, t0:w.t0, alive:w.alive, alive72:w.alive72, done:w.done})); S.funderQueue = S.funderQueue || []; S.rcQueue = S.rcQueue || [];
 /* Saving copies the whole state, which is big, so it runs at most once every 5 seconds.
    The server asks for any pending save right before it writes to disk (window.__flushSave), so nothing is lost. */
-let saveT = null, saveWarned = false, lastSave = 0;
+let saveT = null, saveWarned = false, lastSave = 0, saveDirty = false;
 function saveNow(){
-  clearTimeout(saveT); saveT = null; lastSave = now();
+  clearTimeout(saveT); saveT = null; lastSave = now(); saveDirty = false;
   prune();
   if (!store.set('state', S) && !saveWarned){ saveWarned = true; feed('error', '', "Couldn't save to this browser's storage. Your journal will be lost if you close the page."); }
 }
+/* v38: on the server, save() only marks the state as changed; the server copies it right before it writes the file
+   (every 60 s, and within 2 s of a trade). Copying the whole state every 5 s was most of the bot's CPU. */
 function save(){
+  if (IS_ENGINE){ saveDirty = true; return; }
   if (saveT) return;
   saveT = setTimeout(saveNow, Math.max(400, 5000 - (now() - lastSave)));
 }
-window.__flushSave = () => { if (saveT) saveNow(); };
+window.__flushSave = () => { if (saveT || saveDirty) saveNow(); };
+/* after a buy or sell: save, and on the server write to disk within a couple of seconds */
+function saveSoon(){ save(); if (window.__persistSoon) try{ window.__persistSoon(); }catch(e){} }
 if (!IS_ENGINE && !IS_REMOTE){
   addEventListener('pagehide', () => window.__flushSave());
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') window.__flushSave(); });
@@ -715,7 +731,7 @@ async function post(body){
       if (/credit|quota|exceeded your|max usage|usage reached/i.test(lastMsg)){ helLog('credits', method, lastMsg); throw new UserError('Your Helius plan is out of credits for now: ' + lastMsg); }
       helLog('429', method, lastMsg);
       GAP = Math.min(3000, Math.round(GAP * 1.7)); okStreak = 0;
-      if (!Array.isArray(body) && body.method === 'getTransactionsForAddress' && a >= 2){ const e = new Error('limited: ' + lastMsg); e.code = -32601; throw e; }
+      if (!Array.isArray(body) && body.method === 'getTransactionsForAddress' && a >= 2){ const e = new Error('limited: ' + lastMsg); e.limited = true; throw e; }
       const ra = parseFloat(r.headers.get('retry-after'));
       await sleep(ra > 0 ? Math.min(60000, ra * 1000) : Math.min(20000, 1500 * 2 ** a));
       continue;
@@ -725,7 +741,7 @@ async function post(body){
     health('hel', 'ok');
     return j;
   }
-  throw new Error('Helius kept asking us to slow down: ' + lastMsg);
+  const e = new Error('Helius kept asking us to slow down: ' + lastMsg); e.limited = true; throw e;
 }
 async function rpc(method, params, free){
   if (!free && DEEP.abort) throw new TooSlow('time limit');
@@ -770,10 +786,18 @@ async function sigsAll(addr, maxPages){
   return {sigs:all, capped:true};
 }
 async function getTxs(sigs){ return (await rpcBatch(sigs.map(s => ({method:'getTransaction', params:[s, TXOPTS]})))).filter(Boolean); }
+/* v38: a Helius slow-down switches to the standard (costlier) lookups for an hour only; before, it stayed switched until a restart */
+let MODE_BACK = 0;
 async function tryGtfa(fn, fallback){
+  if (MODE === 'std' && MODE_BACK && now() > MODE_BACK){ MODE = 'gtfa'; MODE_BACK = 0; }
   if (MODE === 'gtfa'){
     try{ return await fn(); }
-    catch(e){ if (e instanceof UserError) throw e; if (planError(e)) MODE = 'std'; else throw e; }
+    catch(e){
+      if (e instanceof UserError) throw e;
+      if (e.limited){ MODE = 'std'; MODE_BACK = now() + 3600e3; if (IS_ENGINE) console.warn('Helius is busy: using standard lookups for an hour'); }
+      else if (planError(e)){ MODE = 'std'; MODE_BACK = 0; if (IS_ENGINE) console.warn('Helius: getTransactionsForAddress not available, using standard lookups: ' + String(e.message || '').slice(0, 120)); }
+      else throw e;
+    }
   }
   return fallback();
 }
@@ -1143,13 +1167,13 @@ async function buy(c, m, h, deep, dec, creator){
   const p = {id:c.mint + ':' + now(), mint:c.mint, sym:m.sym || c.sym || short(c.mint), name:m.name, url:m.url, at:now(),
     cost:size, tokens, tokens0:tokens, entry:avg, spot0:m.price, liq0:m.liq, mcap0:m.mcap, price:m.price, liq:m.liq, mcap:m.mcap, peak:m.price,
     realized:0, costs:buyCost, tpHit:false, misses:0, holders0:h.owners, curve:!!m.curve, why:bits.join(' · '), hwAt:now(),
-    dec, dex:m.dex, pair:m.pair, route, quoted, impact, creator, created:m.created || null,
+    dec, dex:m.dex, pair:m.pair, route, quoted, impact, creator, created:m.created || null, gap0:quoted && m.price > 0 ? avg / m.price - 1 : null,
     at0:{vol1h:m.vol1h, txs1h:m.buys1h + m.sells1h, avgTrade:(m.buys1h + m.sells1h) ? m.vol1h / (m.buys1h + m.sells1h) : null, ch5m:m.ch5m, ch1h:m.ch1h, ageMin:m.created ? Math.round((now() - m.created) / 60000) : null, mcap:m.mcap}};
   S.positions.push(p); S.stats.bought++;
   c.status = 'bought'; c.reason = 'Bought'; learnEv(c, 'bought', 'Bought');
   tradeAlert('🟢 <b>Bought ' + esc(p.sym) + '</b>: ' + usd(size) + ' at ' + price(avg) + '\n' + usd(m.mcap) + ' market cap · ' + usd(m.liq) + ' liquidity · via ' + esc(route) + (m.url ? '\n' + m.url : ''));
   feed('buy', p.sym, 'Bought ' + usd(size) + ' at ' + price(avg) + (quoted ? ' (real quote, via ' + route + ')' : ' (estimated)') + '. ' + bits.slice(0, 4).join(' · '), tagOf(p.mint));
-  equityPoint(); save(); render();
+  equityPoint(); saveSoon(); render();
 }
 async function partial(p, frac, why){
   if (p.busy) return; p.busy = true;
@@ -1162,6 +1186,7 @@ async function partial(p, frac, why){
     p.note = why + ' (' + usd(r.got) + ')';
     tradeAlert('💰 <b>Sold half of ' + esc(p.sym) + '</b>: ' + esc(why) + ', got back ' + usd(r.got));
     feed('win', p.sym, 'Sold half: ' + why + '. Got back ' + usd(r.got) + (r.quoted ? ' (real quote)' : '') + '; stop on the rest moved to the buy price.', tagOf(p.mint));
+    saveSoon();
   } finally { p.busy = false; }
 }
 async function closePos(p, why, zero, pre){
@@ -1173,7 +1198,8 @@ async function closePos(p, why, zero, pre){
   const out = p.realized + r.got, pnl = out - p.cost;
   const t = {mint:p.mint, sym:p.sym, url:p.url, at:p.at, sold:now(), cost:p.cost, out, pnl, pnlPct:pnl / p.cost,
     entry:p.entry, exit:p.price, peakPct:p.peak / p.entry - 1, why:p.why, exitWhy:why, half:p.tpHit ? p.note : '', costs:p.costs || 0,
-    route:p.route || dexName(p.dex), dex:p.dex, quotedBuy:!!p.quoted, quotedSell:r.quoted, tokens0:p.tokens0 || p.tokens, liq0:p.liq0, realPeak:p.realPeak != null ? p.realPeak : null, at0:p.at0 || null};
+    route:p.route || dexName(p.dex), dex:p.dex, quotedBuy:!!p.quoted, quotedSell:r.quoted, tokens0:p.tokens0 || p.tokens, liq0:p.liq0, realPeak:p.realPeak != null ? p.realPeak : null, at0:p.at0 || null,
+    spot0:p.spot0 != null ? p.spot0 : null, gap0:p.gap0 != null ? p.gap0 : null, impact:p.impact != null ? p.impact : null, real0:p.real0 != null ? p.real0 : null, real0s:p.real0s != null ? p.real0s : null};
   if (/^quick-flip/.test(why) && CFG.tpUsd > 0) t.wf = whatIfStart(t);
   t.creator = p.creator || null;
   if (p.creator && /liquidity pulled|marked it as rugged|disappeared/.test(why)) blRug(p.creator, {mint:p.mint, sym:p.sym}, p.sym + ' rugged while we held it (' + why.split(' (')[0] + ')');
@@ -1181,7 +1207,7 @@ async function closePos(p, why, zero, pre){
   S.positions = S.positions.filter(x => x !== p);
   tradeAlert((pnl >= 0 ? '✅' : '🔴') + ' <b>Sold ' + esc(p.sym) + ': ' + money(pnl) + ' (' + pctS(pnl / p.cost) + ')</b>\n' + esc(why.charAt(0).toUpperCase() + why.slice(1)) + '\nFake balance: ' + dollars(equity()));
   feed(pnl >= 0 ? 'win' : 'loss', p.sym, 'Sold: ' + why + '. Result ' + money(pnl) + ' (' + pctS(pnl / p.cost) + ')' + (r.quoted ? ', real quote' : zero ? '' : ', estimated') + '.', tagOf(p.mint));
-  equityPoint(); save(); render();
+  equityPoint(); saveSoon(); render();
 }
 
 /* ---------- "what if the target had been bigger?" ---------- */
@@ -1322,6 +1348,7 @@ async function fastWatch(){
     p.fastAt = now();
     const val = q.got + p.realized, real = val / p.cost - 1;
     p.realNow = real; p.realPeak = Math.max(p.realPeak == null ? -1 : p.realPeak, real);
+    if (p.real0 == null && !p.realized && now() - p.at <= 30000){ p.real0 = real; p.real0s = Math.round((now() - p.at) / 1000); }   // v38: what selling right after the buy would get = the real cost of a round trip
     const pk = p.realPeak;
     if (+CFG.beAt > 0 && pk >= CFG.beAt / 100 && !p.be){ p.be = true; }
     const stop = (p.tpHit || p.be) ? 0 : -CFG.stopLoss / 100;
@@ -1655,12 +1682,29 @@ function dailySummaryText(day){
     '', 'Fake balance: ' + dollars(equity()) + ' (' + money(equity() - S.start) + ' since start)',
     all.length ? 'All-time win rate: ' + Math.round(100 * allW / all.length) + '% over ' + all.length + ' trades' : null,
     'Open trades: ' + S.positions.length + ' · Coins checked so far: ' + S.stats.seen.toLocaleString()];
+  const lab = labNow();
+  if (lab && lab.tg) lines.push('', '🧪 ' + esc(lab.tg));
   return lines.filter(x => x !== null).join('\n');
+}
+/* v38: once Helius is off (out of credits, bad key), ask it once every 6 hours whether it works again (1 credit),
+   so deep checks come back after the monthly reset without a restart */
+let deepOffSince = 0, deepProbeAt = 0, deepProbing = false;
+async function probeHelius(){
+  if (deepProbing) return; deepProbing = true; deepProbeAt = now();
+  try{
+    await rpc('getSlot', [], true);
+    DEEP_OFF = ''; MODE = 'gtfa'; MODE_BACK = 0; GAP = 350; okStreak = 0; health('hel', 'ok');
+    feed('info', '', 'Helius is answering again, so deep checks are back on.'); renderBanners();
+    if (IS_ENGINE) console.log('Helius answering again: deep checks back on');
+  } catch(e){ if (!(e instanceof UserError) && e.limited) deepProbeAt = now() - 5.5 * 3600e3; }   // only busy: ask again in 30 min
+  finally { deepProbing = false; }
 }
 /* every minute: nightly summary, and a warning if scouting has stalled */
 let stallWarned = false;
 function watchdog(){
   if (IS_REMOTE) return;
+  if (DEEP_OFF && CFG.heliusKey){ if (!deepOffSince) deepOffSince = now(); if (now() - Math.max(deepOffSince, deepProbeAt) > 6 * 3600e3) probeHelius(); }
+  else deepOffSince = 0;
   const t = laNow();
   if (CFG.tgDaily && t.hour >= 21 && S.lastSummary !== t.day){ S.lastSummary = t.day; save(); tg(dailySummaryText(t.day)); }
   if (CFG.tgHealth && S.running){
@@ -1943,7 +1987,10 @@ function renderStrat(){
   const T = S.trades, wins = T.filter(t => t.pnl > 0), losses = T.filter(t => t.pnl <= 0);
   const avgW = wins.length ? wins.reduce((s, t) => s + t.pnl, 0) / wins.length : null;
   const avgL = losses.length ? -losses.reduce((s, t) => s + t.pnl, 0) / losses.length : null;
-  const costs = T.reduce((s, t) => s + (t.costs || 0), 0);
+  /* v38: the old 'fees + slippage' sum measured against the lagging price feed and was 3-5x too high. Show the measured cost of a
+     round trip instead (what selling right after the buy would get back), or the network fees until a trade has that measure. */
+  const rt = T.filter(t => t.real0 != null && t.real0s != null && t.real0s <= 30), rtUsd = rt.length ? -rt.reduce((s, t) => s + t.real0 * t.cost, 0) / rt.length : null;
+  const rtPct = rt.length ? -rt.reduce((s, t) => s + t.real0, 0) / rt.length * 100 : null;
   const per = T.length ? T.reduce((s, t) => s + t.pnl, 0) / T.length : null;
   const be = avgW != null && avgL != null && avgW + avgL > 0 ? avgL / (avgW + avgL) : null;
   const wr = T.length ? wins.length / T.length : null;
@@ -1954,7 +2001,8 @@ function renderStrat(){
     ['Average loss', avgL != null ? '<span class="down">' + money(-avgL) + '</span>' : '—', losses.length + ' losing trade' + (losses.length === 1 ? '' : 's')],
     ['Profit per trade', per != null ? '<span class="' + cls(per) + '">' + money(per) + '</span>' : '—', 'after all fees and slippage'],
     ['Win rate needed', be != null ? Math.round(be * 100) + '%' : '—', be != null && wr != null ? 'to break even · you have ' + Math.round(wr * 100) + '%' : 'shows after a win and a loss'],
-    ['Fees + slippage paid', T.length ? usd(costs) : '—', T.length ? (T.length / hrs).toFixed(1) + ' trades per hour' : 'no finished trades yet'],
+    rtUsd != null ? ['Cost to get in and out', usd(rtUsd) + ' <span class="muted" style="font-size:.8em">(' + pctN(rtPct) + ')</span>', 'per trade, selling right after buying · measured on ' + rt.length + ' trade' + (rt.length === 1 ? '' : 's')]
+      : ['Network fees paid', T.length ? usd(T.length * 2 * CFG.netFee) : '—', T.length ? 'trading costs are measured from the next trade on · ' + (T.length / hrs).toFixed(1) + ' trades per hour' : 'no finished trades yet'],
   ];
   $('#strat').innerHTML = tiles.map(([k, v, s2]) => '<div class="stat"><div class="k">' + k + '</div><div class="v">' + v + '</div><div class="s">' + s2 + '</div></div>').join('');
 }
@@ -2047,7 +2095,7 @@ function flowDot(el, e){
    It does the same for coins that crashed, so wallets that buy everything early
    (sniper bots) don't look smart. Wallets early on several winners and few flops rise to the top.
    ===================================================================== */
-const STUDY = {RUNNER:3, BUYERS:30, TIME_LIMIT:60000, MAX_WALLETS:6000};
+const STUDY = {RUNNER:3, BUYERS:30, TIME_LIMIT:60000, MAX_WALLETS:3000, KEEP_R:12};
 function studyAdd(c, kind){
   const st = S.study;
   if (c.studied || st.done[c.mint] || st.queue.some(q => q.mint === c.mint)) return;
@@ -2092,7 +2140,10 @@ async function studyStep(){
     if (q.kind === 'runner') st.runners++; else st.flops++;
     for (const w of res.buyers){
       const v = st.wallets[w] || (st.wallets[w] = {r:[], f:0, first:now()});
-      if (q.kind === 'runner'){ if (!v.r.some(x => x.m === q.mint)) v.r.push({m:q.mint, s:q.sym, x:Math.round(q.hi * 10) / 10}); }
+      if (q.kind === 'runner' && !v.r.some(x => x.m === q.mint)){
+        const n0 = rCount(v); v.r.push({m:q.mint, s:q.sym, x:Math.round(q.hi * 10) / 10});
+        if (v.r.length > STUDY.KEEP_R){ v.r.splice(0, v.r.length - STUDY.KEEP_R); v.rn = n0 + 1; } else if (v.rn) v.rn = n0 + 1;
+      }
       else v.f++;
       v.last = now();
     }
@@ -2102,14 +2153,20 @@ async function studyStep(){
   const keys = Object.keys(st.done); if (keys.length > 1500) for (const k of keys.slice(0, keys.length - 1500)) delete st.done[k];
   save();
 }
+/* keep at most MAX_WALLETS (v38: before, wallets with a winner were never dropped) */
 function studyPrune(){
   const st = S.study, ks = Object.keys(st.wallets);
   if (ks.length <= STUDY.MAX_WALLETS) return;
-  ks.filter(k => st.wallets[k].r.length === 0).sort((a, b) => st.wallets[a].last - st.wallets[b].last)
-    .slice(0, ks.length - STUDY.MAX_WALLETS).forEach(k => delete st.wallets[k]);
+  /* two thirds of the room for the wallets early on the most winners, the rest for the most recently seen (so a new wallet can
+     reach 2 winners before it is dropped) */
+  const rows = ks.map(k => [k, rCount(st.wallets[k]), st.wallets[k].last || 0]).sort((a, b) => b[1] - a[1] || b[2] - a[2]);
+  const top = Math.round(STUDY.MAX_WALLETS * 2 / 3), rest = rows.slice(top).sort((a, b) => (b[1] > 0) - (a[1] > 0) || b[2] - a[2]);
+  for (const [k] of rest.slice(STUDY.MAX_WALLETS - top)) delete st.wallets[k];
 }
+/* how many winners a wallet was early on (rn = full count once the list is trimmed to the last few) */
+const rCount = v => v ? (v.rn != null ? v.rn : (v.r || []).length) : 0;
 /* a wallet counts as "smart" once it was early on 2+ winners and on more winners than flops */
-const isSmart = v => v && v.r.length >= 2 && v.r.length > v.f;
+const isSmart = v => !!v && rCount(v) >= 2 && rCount(v) > v.f;
 function smartMatch(c, wallets){
   const st = S.study, found = wallets.filter(w => isSmart(st.wallets[w]));
   if (!found.length) return;
@@ -2235,7 +2292,9 @@ function learnFinishMin(w){
     r30:to30.length ? to30[to30.length - 1][1] : null,
     up20:first(p => p[1] != null && p[1] >= 1.2), up50:first(p => p[1] != null && p[1] >= 1.5),
     down10:first(p => p[1] != null && p[1] <= 0.9), down20:first(p => p[1] != null && p[1] <= 0.8), rug};
-  if (window.__learnArchive) try{ window.__learnArchive(JSON.stringify({mint:w.mint, t0:w.t0, p0:w.p0, mp:w.mp, px:w.px || []}), 'min'); }catch(e){}
+  /* v38: each line carries what the nightly lab needs to replay the bot's decisions (features, decisions so far, safety verdicts) */
+  if (window.__learnArchive) try{ window.__learnArchive(JSON.stringify({mint:w.mint, t0:w.t0, p0:w.p0, mp:w.mp, px:w.px || [], v:38, sym:w.sym, src:w.src,
+    created:w.created, f:w.f, ev:w.ev, rc:w.rc, rc0:w.rc0, rcs:w.rcs, pq:w.pq, lhi:w.lhi}), 'min'); }catch(e){}
   w.mp = undefined; w.px = undefined; w.lhi = undefined; w.mDone = true;   // = undefined, not delete: same saved data, less memory
 }
 /* Every minute, price every followed coin that is still in its sampling window, 30 coins per request,
@@ -2273,11 +2332,52 @@ async function learnMinuteStep(){
         const liq = m && m.liq != null ? Math.round(m.liq) : null;
         pts.push(m && m.price > 0 ? [sec, sig4(m.price / w.p0), liq] : [sec, null, null]);
         if (m && m.price > 0 && liq != null && liq > (w.lhi || 0)) w.lhi = liq;
+        if (m && m.price > 0 && liq != null && liq >= SHADOW.MIN_LIQ && !w.rc && !w.rcs && !shadowSeen.has(w.mint)) shadowAdd(w.mint, !!m.curve, liq);
         /* note pool or exchange switches (e.g. leaving the pump.fun curve), so a price jump from a switch isn't read as a real move */
         if (m && m.pair && m.pair !== w.lp){ if (w.lp) (w.px || (w.px = [])).push([sec, m.dex + (m.curve ? ':curve' : ''), m.pair]); w.lp = m.pair; }
       }
     }
   } finally { minuting = false; }
+}
+/* v38 'shadow' safety check: most coins whose pool reaches $15K fail the quick checks before the bot asks RugCheck, so the lab
+   can't tell which of them the bot could really have bought. Ask RugCheck (free) for them in the background: only while RugCheck
+   is idle, at most one every 90 s, biggest pool first, never Helius (no credits). The verdict is saved as w.rcs; it never affects buying. */
+const SHADOW = {MIN_LIQ:15000, GAP:90000, Q:150};
+const shadowQ = [], shadowSeen = new Set();
+let shadowAt = 0, shadowBusy = false;
+function shadowAdd(mint, curve, liq){
+  shadowSeen.add(mint); shadowQ.push({mint, curve, liq});
+  if (shadowQ.length > SHADOW.Q) shadowQ.shift();
+  if (shadowSeen.size > 20000) shadowSeen.clear();
+}
+/* one try, its own 10-s timeout; it takes a turn in RugCheck's queue but never slows it down, marks it as down, or retries */
+async function rcShadowFetch(mint){
+  const H = HOST.rc; H.next = Math.max(H.next, now()) + H.gap;
+  const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 10000);
+  try{
+    const r = await fetch('https://api.rugcheck.xyz/v1/tokens/' + mint + '/report', {signal:ctl.signal, headers:{accept:'application/json'}});
+    if (r.status === 404 || r.status === 400) return null;
+    if (!r.ok) throw new Error('RugCheck ' + r.status);
+    return await r.json();
+  } finally { clearTimeout(to); }
+}
+async function rcShadowStep(){
+  if (shadowBusy || !shadowQ.length || now() - shadowAt < SHADOW.GAP || now() < rcDownUntil || now() < HOST.rc.next + 1500 || HOST.rc.gap > 900) return;
+  const lv = q => Math.max(q.liq, (S.learn.watch[q.mint] || {}).lhi || 0);   // the pool now, not when it was queued
+  let bi = 0; for (let i = 1; i < shadowQ.length; i++) if (lv(shadowQ[i]) > lv(shadowQ[bi])) bi = i;
+  const q = shadowQ.splice(bi, 1)[0], w = S.learn.watch[q.mint];
+  if (!w || w.rc || w.rcs || w.mDone) return;
+  shadowBusy = true; shadowAt = now();
+  try{
+    const rep = await rcShadowFetch(q.mint);
+    const w2 = S.learn.watch[q.mint]; if (!w2 || w2.rc || w2.mDone) return;
+    const dt = Math.round((now() - w2.t0) / 1000), liq = lv(q);
+    if (!rep){ w2.rcs = {dt, none:1, liq}; return; }
+    let r = rugEval(rep, {curve:q.curve});
+    if (r.ok && rep.creator && S.blacklist[rep.creator]) r = {ok:false, hard:true, key:'Deployer is blacklisted'};
+    w2.rcs = {dt, ok:!!r.ok, hard:!!r.hard, key:r.ok ? '' : (r.key || ''), liq};
+  } catch(e){ shadowAt = now() + 10 * 60000; }   // RugCheck busy or down: leave it alone for ~12 minutes
+  finally { shadowBusy = false; }
 }
 /* keep only what the dashboard and the survival count need for a finished coin; the full row is in learn.jsonl */
 const slimRow = w => ({mint:w.mint, t0:w.t0, alive:w.alive, alive72:w.alive72, done:w.done});
@@ -2386,8 +2486,18 @@ async function learnStep(){
     learnTrim(); save();
   } finally { learning = false; }
 }
+/* the nightly lab's latest report (server only; written by lab.js), if it is less than 36 hours old */
+function labNow(){
+  const r = S._lab !== undefined ? S._lab : (window.__labReport ? window.__labReport() : null);
+  return r && r.at && now() - r.at < 36 * 3600e3 ? r : null;
+}
 function learnNote(){
   const L = S.learn; if (!L) return '';
+  const lab = labNow();
+  if (lab && lab.short) return learnNote0(L) + ' · Lab: ' + lab.short;
+  return learnNote0(L);
+}
+function learnNote0(L){
   const nw = L.nWatch != null ? L.nWatch : Object.keys(L.watch).length;
   const done = L.nDone != null ? L.nDone : L.rows.length, alive = L.nAlive != null ? L.nAlive : L.rows.filter(w => w.alive).length;
   return ' · Learning log: ' + nw + ' coins followed, ' + done + ' finished' + (done ? ' (' + Math.round(alive / done * 100) + '% survived 24h)' : '');
@@ -2456,7 +2566,7 @@ function doSettings(n){
   for (const k of SECRETS) if (!n[k] && old[k] && n._keepKey) n[k] = old[k];
   if (n.tgToken !== old.tgToken){ if (!n.tgChat || n.tgToken !== old.tgToken) n.tgChat = n.tgToken === old.tgToken ? n.tgChat : ''; tgFound = false; }
   delete n._keepKey;
-  CFG = Object.assign({}, DEF, n, {_v15liq:true, _v31credits:true}); store.set('cfg', CFG);
+  CFG = Object.assign({}, DEF, n, {_v15liq:true, _v31credits:true, _v38study:true}); store.set('cfg', CFG);
   if (CFG.heliusKey !== old.heliusKey){ DEEP_OFF = ''; MODE = 'gtfa'; HEALTH.hel = null; }
   if (CFG.startCash !== old.startCash && !S.trades.length && !S.positions.length){ S.cash = S.start = +CFG.startCash; S.equity = [[now(), S.start]]; }
   save(); render();
@@ -2500,10 +2610,10 @@ let slimStudyC = null;
 function slimStudy(){
   if (slimStudyC && now() - slimStudyC.t < 30000) return slimStudyC.v;
   const st = S.study || {wallets:{}, hits:[], queue:[]};
-  const list = Object.entries(st.wallets || {}).filter(([, v]) => v.r.length >= 1)
-    .sort((a, b) => (b[1].r.length - b[1].f * 0.5) - (a[1].r.length - a[1].f * 0.5) || b[1].last - a[1].last);
+  const list = Object.entries(st.wallets || {}).filter(([, v]) => rCount(v) >= 1)
+    .sort((a, b) => (rCount(b[1]) - b[1].f * 0.5) - (rCount(a[1]) - a[1].f * 0.5) || b[1].last - a[1].last);
   const v = {study:{runners:st.runners || 0, flops:st.flops || 0, queue:st.queue || [], hits:(st.hits || []).slice(0, 12),
-      wallets:Object.fromEntries(list.slice(0, 15).map(([w, x]) => [w, {r:x.r.slice(-4), rn:x.r.length, f:x.f, last:x.last, sm:isSmart(x)}])),
+      wallets:Object.fromEntries(list.slice(0, 15).map(([w, x]) => [w, {r:x.r.slice(-4), rn:rCount(x), f:x.f, last:x.last, sm:isSmart(x)}])),
       _smartN:list.filter(([, x]) => isSmart(x)).length},
     _strikeN:Object.entries(S.strikes).filter(([a, x]) => !S.blacklist[a] && x.n > 0).length};
   /* blacklist: the newest 500 (the most the panel shows) plus the totals */
@@ -2523,6 +2633,7 @@ function slim(){
   s._waiting = all.filter(c => c.status === 'waiting' || c.status === 'new').length;
   s._after = afterStats(all);
   s._deepSym = DEEP.running && S.seen[DEEP.running] ? S.seen[DEEP.running].sym : '';
+  { const lab = window.__labReport ? window.__labReport() : null; s._lab = lab ? {at:lab.at, short:lab.short, tg:lab.tg} : null; }
   const cfg = Object.assign({}, CFG, {_has:{}});
   for (const k of SECRETS){ cfg._has[k] = !!CFG[k]; cfg[k] = ''; }
   return {S:s, CFG:cfg, BUSY, HEALTH, HEALTH_MSG, DEEP_OFF, serverTime:now()};
@@ -2689,6 +2800,7 @@ if (IS_REMOTE){
   setInterval(trackSkipped, 2 * 60000);
   setInterval(learnStep, 5 * 60000);
   setInterval(learnMinuteStep, 60000);
+  setInterval(() => { rcShadowStep().catch(() => {}); }, 15000);
   setInterval(() => { studyStep().catch(() => {}); }, 45000);
   setInterval(trackSold, 60000);
   setInterval(solPrice, 10 * 60000);

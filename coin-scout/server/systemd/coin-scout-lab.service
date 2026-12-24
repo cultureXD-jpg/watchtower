@@ -1,0 +1,13 @@
+[Unit]
+Description=Coin Scout nightly lab report (replays the rules on logged coins; report only, never changes settings)
+After=coin-scout.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/watchtower/coin-scout/server
+ExecStart=/usr/bin/node --max-old-space-size=200 /opt/watchtower/coin-scout/server/lab.js
+Environment=COINSCOUT_DATA=/var/lib/coin-scout
+Nice=19
+IOSchedulingClass=idle
+MemoryMax=300M
+TimeoutStartSec=15min
